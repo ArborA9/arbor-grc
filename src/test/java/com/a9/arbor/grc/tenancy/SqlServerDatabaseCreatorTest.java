@@ -33,6 +33,18 @@ class SqlServerDatabaseCreatorTest {
     }
 
     @Test
+    void enablesReadCommittedSnapshotOnNewDatabase() {
+        assertEquals("ALTER DATABASE [arbor_tenant_a] SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK AFTER 10 SECONDS",
+                SqlServerDatabaseCreator.enableReadCommittedSnapshotStatement("arbor_tenant_a"));
+    }
+
+    @Test
+    void readCommittedSnapshotStatementRejectsUnsafeName() {
+        assertThrows(IllegalArgumentException.class,
+                () -> SqlServerDatabaseCreator.enableReadCommittedSnapshotStatement("a]; DROP DATABASE x--"));
+    }
+
+    @Test
     void rejectsUnsafeDatabaseName() {
         assertThrows(IllegalArgumentException.class,
                 () -> SqlServerDatabaseCreator.createStatement("a]; DROP DATABASE x--", null, "LOCAL"));
