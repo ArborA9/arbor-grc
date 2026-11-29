@@ -3,6 +3,7 @@ package com.a9.arbor.grc.modules.iam.directory;
 import com.a9.arbor.grc.modules.iam.web.dto.EmployeeDirectoryEntry;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatusCode;
@@ -14,11 +15,14 @@ import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
+import java.io.InputStream;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -27,14 +31,21 @@ import java.util.concurrent.ConcurrentHashMap;
  * App-only Microsoft Graph calls using the tenant's existing SSO client id/secret.
  * Timeouts are short. Failures throw {@link GraphDirectoryException}; callers fail open.
  * Not used by the OIDC login path.
+ *
+ * <p>Invite search uses prefix {@code $filter} (reliable with Application {@code User.Read.All}).
+ * {@code $search} is a fallback for name tokens only, without {@code $filter}/{@code $expand}
+ * (those combinations return HTTP 400 or empty on Graph).
  */
 @Component
 public class EntraGraphDirectoryClient {
 
     private static final Logger log = LoggerFactory.getLogger(EntraGraphDirectoryClient.class);
+    private static final ObjectMapper ERROR_JSON = new ObjectMapper();
     private static final String GRAPH = "https://graph.microsoft.com/v1.0";
     private static final String SCOPE = "https://graph.microsoft.com/.default";
     private static final int TOP = 20;
+    private static final String USER_SELECT =
+            "id,displayName,jobTitle,department,mail,userPrincipalName,accountEnabled";
 
     private final RestClient restClient;
     private final ConcurrentHashMap<String, CachedToken> tokens = new ConcurrentHashMap<>();
@@ -112,78 +123,74 @@ public class EntraGraphDirectoryClient {
     public List<EmployeeDirectoryEntry> search(String entraDirectoryId, String clientId,
                                                String clientSecret, String query) {
         String token = accessToken(entraDirectoryId, clientId, clientSecret);
-        try {
-            JsonNode page = getUsers(token, query, true);
-            return GraphUserMapper.fromUsersArray(page.path("value"));
-        } catch (GraphDirectoryException e) {
-            if (isAuthFailure(e)) {
-                throw e;
+        // Prefix $filter works for names and emails. Do not combine $search with $filter or $expand
+        // (Graph returns 400 Request_UnsupportedQuery or empty value arrays).
+        LinkedHashMap<String, EmployeeDirectoryEntry> byId = new LinkedHashMap<>();
+        for (EmployeeDirectoryEntry row : GraphUserMapper.fromUsersArray(
+                getUsersByPrefix(token, query).path("value"))) {
+            if (row.directoryId() != null) {
+                byId.put(row.directoryId(), row);
             }
-            log.debug("Graph user search with $expand=manager failed ({}), retrying without expand",
-                    e.getMessage());
-            JsonNode page = getUsers(token, query, false);
-            return fillManagers(token, GraphUserMapper.fromUsersArray(page.path("value")));
         }
+        // Name tokens (no @): $search finds mid-string matches prefix misses. No $filter / $expand.
+        if (query.indexOf('@') < 0 && byId.size() < TOP) {
+            try {
+                for (EmployeeDirectoryEntry row : GraphUserMapper.fromUsersArray(
+                        getUsersBySearch(token, query).path("value"))) {
+                    if (row.directoryId() != null) {
+                        byId.putIfAbsent(row.directoryId(), row);
+                    }
+                }
+            } catch (GraphDirectoryException e) {
+                if (isAuthFailure(e)) {
+                    throw e;
+                }
+                log.debug("Graph $search fallback skipped: {}", e.getMessage());
+            }
+        }
+        List<EmployeeDirectoryEntry> rows = new ArrayList<>(byId.values());
+        if (rows.size() > TOP) {
+            return List.copyOf(rows.subList(0, TOP));
+        }
+        return List.copyOf(rows);
     }
 
-    private JsonNode getUsers(String token, String query, boolean expandManager) {
-        // Graph $search treats "." and "@" as token breaks, so "jane.doe@" returns nobody.
-        // Prefix filter matches mail, UPN, and display name as the invite field is typed.
-        if (query.indexOf('@') >= 0 || query.indexOf('.') >= 0) {
-            return getUsersByPrefix(token, query, expandManager);
-        }
+    private JsonNode getUsersBySearch(String token, String query) {
+        return getJson(token, searchUsersUrl(query));
+    }
+
+    private JsonNode getUsersByPrefix(String token, String query) {
+        return getJson(token, prefixUsersUrl(query));
+    }
+
+    /** Package-visible for unit tests. No {@code $filter} / {@code $expand} with {@code $search}. */
+    static String searchUsersUrl(String query) {
         String kql = "displayName:" + query
                 + " OR mail:" + query
                 + " OR userPrincipalName:" + query
                 + " OR jobTitle:" + query
                 + " OR department:" + query;
-        StringBuilder url = new StringBuilder(GRAPH).append("/users")
-                .append("?$search=").append(enc("\"" + kql + "\""))
-                .append("&$count=true")
-                .append("&$top=").append(TOP)
-                .append("&$filter=").append(enc("accountEnabled eq true"))
-                .append("&$select=id,displayName,jobTitle,department,mail,userPrincipalName");
-        appendManagerExpand(url, expandManager);
-        return getJson(token, url.toString());
+        return GRAPH + "/users"
+                + "?$search=" + enc("\"" + kql + "\"")
+                + "&$count=true"
+                + "&$top=" + TOP
+                + "&$select=" + enc(USER_SELECT);
     }
 
-    private JsonNode getUsersByPrefix(String token, String query, boolean expandManager) {
+    /**
+     * Package-visible for unit tests. Graph {@code $search} treats "." and "@" as token breaks,
+     * so email typing (and name prefixes) use {@code startswith} filter only.
+     */
+    static String prefixUsersUrl(String query) {
         String literal = query.replace("'", "''");
         String filter = "accountEnabled eq true and ("
                 + "startswith(mail,'" + literal + "') or "
                 + "startswith(userPrincipalName,'" + literal + "') or "
                 + "startswith(displayName,'" + literal + "'))";
-        StringBuilder url = new StringBuilder(GRAPH).append("/users")
-                .append("?$count=true")
-                .append("&$top=").append(TOP)
-                .append("&$filter=").append(enc(filter))
-                .append("&$select=id,displayName,jobTitle,department,mail,userPrincipalName");
-        appendManagerExpand(url, expandManager);
-        return getJson(token, url.toString());
-    }
-
-    private static void appendManagerExpand(StringBuilder url, boolean expandManager) {
-        if (expandManager) {
-            url.append("&$expand=").append(enc("manager($select=displayName,mail,userPrincipalName,jobTitle,department)"));
-        }
-    }
-
-    private List<EmployeeDirectoryEntry> fillManagers(String token, List<EmployeeDirectoryEntry> rows) {
-        List<EmployeeDirectoryEntry> out = new ArrayList<>(rows.size());
-        for (EmployeeDirectoryEntry row : rows) {
-            if (row.directoryId() == null || row.managerName() != null || row.managerEmail() != null) {
-                out.add(row);
-                continue;
-            }
-            try {
-                JsonNode manager = getJson(token, GRAPH + "/users/" + encPath(row.directoryId())
-                        + "/manager?$select=displayName,mail,userPrincipalName,jobTitle,department");
-                out.add(GraphUserMapper.withManager(row, manager));
-            } catch (GraphDirectoryException e) {
-                out.add(row);
-            }
-        }
-        return out;
+        return GRAPH + "/users"
+                + "?$top=" + TOP
+                + "&$filter=" + enc(filter)
+                + "&$select=" + enc(USER_SELECT);
     }
 
     private String accessToken(String entraDirectoryId, String clientId, String clientSecret) {
@@ -200,12 +207,13 @@ public class EntraGraphDirectoryClient {
         form.add("grant_type", "client_credentials");
         try {
             GraphTokenResponse body = restClient.post()
-                    .uri(tokenUrl)
+                    .uri(URI.create(tokenUrl))
                     .contentType(MediaType.APPLICATION_FORM_URLENCODED)
                     .body(form)
                     .retrieve()
                     .onStatus(HttpStatusCode::isError, (req, res) -> {
-                        throw new GraphDirectoryException("Graph token HTTP " + res.getStatusCode().value());
+                        throw new GraphDirectoryException("Graph token HTTP " + res.getStatusCode().value()
+                                + graphErrorSuffix(res.getBody()));
                     })
                     .body(GraphTokenResponse.class);
             if (body == null || body.accessToken() == null || body.accessToken().isBlank()) {
@@ -223,19 +231,41 @@ public class EntraGraphDirectoryClient {
 
     private JsonNode getJson(String token, String url) {
         try {
+            // Absolute URI — do not pass as a URI template ($filter / $search are not variables).
             return restClient.get()
-                    .uri(url)
+                    .uri(URI.create(url))
                     .header("Authorization", "Bearer " + token)
                     .header("ConsistencyLevel", "eventual")
                     .retrieve()
                     .onStatus(HttpStatusCode::isError, (req, res) -> {
-                        throw new GraphDirectoryException("Graph HTTP " + res.getStatusCode().value());
+                        throw new GraphDirectoryException("Graph HTTP " + res.getStatusCode().value()
+                                + graphErrorSuffix(res.getBody()));
                     })
                     .body(JsonNode.class);
         } catch (GraphDirectoryException e) {
             throw e;
         } catch (RestClientException e) {
             throw new GraphDirectoryException("Graph request failed", e);
+        }
+    }
+
+    private static String graphErrorSuffix(InputStream body) {
+        if (body == null) {
+            return "";
+        }
+        try {
+            JsonNode err = ERROR_JSON.readTree(body).path("error");
+            String code = err.path("code").asText("");
+            String message = err.path("message").asText("");
+            if (code.isEmpty() && message.isEmpty()) {
+                return "";
+            }
+            if (message.length() > 160) {
+                message = message.substring(0, 160);
+            }
+            return " (" + code + (message.isEmpty() ? "" : ": " + message) + ")";
+        } catch (Exception e) {
+            return "";
         }
     }
 
